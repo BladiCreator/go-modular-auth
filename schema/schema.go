@@ -28,6 +28,14 @@ var (
 	ErrInvalidReference = errors.New("schema: invalid foreign key reference")
 )
 
+// Canonical storage engine dialect identifiers used with DialectDDL.
+const (
+	DialectPostgres  = "postgres"
+	DialectMySQL     = "mysql"
+	DialectSQLite    = "sqlite"
+	DialectSurrealDB = "surrealdb"
+)
+
 // DataType represents the canonical data types supported across all storage engines.
 type DataType string
 
@@ -78,11 +86,35 @@ func (f Field) EffectiveDBName() string {
 	return f.Name
 }
 
+// IndexKind specifies the storage index strategy for a schema.Index.
+// The zero value (IndexBTree) preserves backward compatibility with existing index declarations.
+type IndexKind string
+
+const (
+	// IndexBTree represents a standard B-Tree (or engine-default) index.
+	IndexBTree IndexKind = ""
+	// IndexFullText represents a full-text search index over one or more string fields.
+	IndexFullText IndexKind = "fulltext"
+	// IndexHash represents a single-field hash index for equality lookups.
+	IndexHash IndexKind = "hash"
+)
+
+// IsValid reports whether k is a supported index kind.
+func (k IndexKind) IsValid() bool {
+	switch k {
+	case IndexBTree, IndexFullText, IndexHash:
+		return true
+	default:
+		return false
+	}
+}
+
 // Index describes a single or composite index on a model.
 type Index struct {
 	Name   string
 	Fields []string
 	Unique bool
+	Kind   IndexKind
 }
 
 // Model represents a domain entity table or collection in the storage engine.
@@ -92,6 +124,7 @@ type Model struct {
 	PrimaryKey string
 	Fields     map[string]Field
 	Indexes    []Index
+	dialectDDL map[string][]string
 }
 
 // NewModel creates an empty Model initialized with the given name, table name, and primary key.
@@ -102,6 +135,7 @@ func NewModel(name, tableName, primaryKey string) *Model {
 		PrimaryKey: primaryKey,
 		Fields:     make(map[string]Field),
 		Indexes:    make([]Index, 0),
+		dialectDDL: make(map[string][]string),
 	}
 }
 
@@ -126,6 +160,25 @@ func (m *Model) GetField(name string) (Field, bool) {
 	return f, ok
 }
 
+// AddDialectDDL appends engine-specific DDL statements (e.g. triggers, events, computed fields)
+// scoped to this model for the given dialect. Dialect names are normalized by trimming whitespace
+// and lowercasing; blank dialects and blank statements are ignored.
+func (m *Model) AddDialectDDL(dialect string, stmts ...string) {
+	if m == nil {
+		return
+	}
+	m.dialectDDL = appendDialectDDL(m.dialectDDL, dialect, stmts...)
+}
+
+// DialectDDL returns a defensive copy of the model's DDL statements registered for dialect.
+// Dialect names are normalized by trimming whitespace and lowercasing.
+func (m *Model) DialectDDL(dialect string) []string {
+	if m == nil {
+		return []string{}
+	}
+	return copyDialectDDL(m.dialectDDL, dialect)
+}
+
 // Clone creates a deep copy of the model.
 func (m *Model) Clone() *Model {
 	cloned := &Model{
@@ -134,24 +187,38 @@ func (m *Model) Clone() *Model {
 		PrimaryKey: m.PrimaryKey,
 		Fields:     make(map[string]Field, len(m.Fields)),
 		Indexes:    make([]Index, len(m.Indexes)),
+		dialectDDL: cloneDialectDDLMap(m.dialectDDL),
 	}
 	for k, v := range m.Fields {
+		if v.References != nil {
+			refCopy := *v.References
+			v.References = &refCopy
+		}
 		cloned.Fields[k] = v
 	}
-	copy(cloned.Indexes, m.Indexes)
+	for i, idx := range m.Indexes {
+		idxCopy := idx
+		if idx.Fields != nil {
+			idxCopy.Fields = make([]string, len(idx.Fields))
+			copy(idxCopy.Fields, idx.Fields)
+		}
+		cloned.Indexes[i] = idxCopy
+	}
 	return cloned
 }
 
 // Schema aggregates all Models in the authentication engine and manages extensions.
 type Schema struct {
-	mu     sync.RWMutex
-	models map[string]*Model
+	mu         sync.RWMutex
+	models     map[string]*Model
+	dialectDDL map[string][]string
 }
 
 // New creates an empty Schema.
 func New() *Schema {
 	return &Schema{
-		models: make(map[string]*Model),
+		models:     make(map[string]*Model),
+		dialectDDL: make(map[string][]string),
 	}
 }
 
@@ -223,6 +290,39 @@ func (s *Schema) ExtendModel(modelName string, fields ...Field) error {
 	return nil
 }
 
+// AddDialectDDL appends schema-level DDL statements (e.g. extensions, analyzers, functions)
+// emitted before table definitions for the given dialect. Dialect names are normalized by
+// trimming whitespace and lowercasing; blank dialects and blank statements are ignored.
+func (s *Schema) AddDialectDDL(dialect string, stmts ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.dialectDDL = appendDialectDDL(s.dialectDDL, dialect, stmts...)
+}
+
+// DialectDDL returns a defensive copy of the schema-level DDL statements registered for dialect.
+func (s *Schema) DialectDDL(dialect string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return copyDialectDDL(s.dialectDDL, dialect)
+}
+
+// ExtendModelDialectDDL appends model-scoped DDL statements for dialect on an existing model.
+// Returns ErrModelNotFound if modelName is not registered in the schema.
+func (s *Schema) ExtendModelDialectDDL(modelName, dialect string, stmts ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.models[modelName]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrModelNotFound, modelName)
+	}
+
+	m.AddDialectDDL(dialect, stmts...)
+	return nil
+}
+
 // Validate checks the overall integrity of the schema, ensuring all primary keys,
 // field data types, indexes, and foreign key references are consistent.
 func (s *Schema) Validate() error {
@@ -260,12 +360,19 @@ func (s *Schema) Validate() error {
 		}
 
 		// Verify indexes
+		seenIndexes := make(map[string]struct{}, len(m.Indexes))
 		for _, idx := range m.Indexes {
-			for _, fName := range idx.Fields {
-				if _, ok := m.Fields[fName]; !ok {
-					return fmt.Errorf("%w: index %q on model %q references nonexistent field %q",
-						ErrInvalidModel, idx.Name, modelName, fName)
-				}
+			idxName := strings.TrimSpace(idx.Name)
+			if idxName == "" {
+				return fmt.Errorf("%w: index on model %q has empty name", ErrInvalidModel, modelName)
+			}
+			if _, dup := seenIndexes[idxName]; dup {
+				return fmt.Errorf("%w: duplicate index name %q on model %q", ErrInvalidModel, idxName, modelName)
+			}
+			seenIndexes[idxName] = struct{}{}
+
+			if err := validateModelIndex(modelName, m, idx); err != nil {
+				return err
 			}
 		}
 	}
@@ -281,6 +388,90 @@ func (s *Schema) Clone() *Schema {
 	cloned := New()
 	for _, m := range s.models {
 		_ = cloned.AddModel(m.Clone())
+	}
+	cloned.dialectDDL = cloneDialectDDLMap(s.dialectDDL)
+	return cloned
+}
+
+func validateModelIndex(modelName string, m *Model, idx Index) error {
+	if !idx.Kind.IsValid() {
+		return fmt.Errorf("%w: index %q on model %q has invalid kind %q", ErrInvalidModel, idx.Name, modelName, idx.Kind)
+	}
+
+	switch idx.Kind {
+	case IndexFullText:
+		if len(idx.Fields) == 0 {
+			return fmt.Errorf("%w: fulltext index %q on model %q must specify at least one field", ErrInvalidModel, idx.Name, modelName)
+		}
+		if idx.Unique {
+			return fmt.Errorf("%w: fulltext index %q on model %q cannot be unique", ErrInvalidModel, idx.Name, modelName)
+		}
+	case IndexHash:
+		if len(idx.Fields) != 1 {
+			return fmt.Errorf("%w: hash index %q on model %q must specify exactly one field, got %d", ErrInvalidModel, idx.Name, modelName, len(idx.Fields))
+		}
+		if idx.Unique {
+			return fmt.Errorf("%w: hash index %q on model %q cannot be unique", ErrInvalidModel, idx.Name, modelName)
+		}
+	}
+
+	for _, fName := range idx.Fields {
+		field, ok := m.Fields[fName]
+		if !ok {
+			return fmt.Errorf("%w: index %q on model %q references nonexistent field %q",
+				ErrInvalidModel, idx.Name, modelName, fName)
+		}
+		if idx.Kind == IndexFullText && field.Type != TypeString {
+			return fmt.Errorf("%w: fulltext index %q on model %q field %q must be of type %q, got %q",
+				ErrInvalidModel, idx.Name, modelName, fName, TypeString, field.Type)
+		}
+	}
+
+	return nil
+}
+
+func normalizeDialect(dialect string) string {
+	return strings.ToLower(strings.TrimSpace(dialect))
+}
+
+func appendDialectDDL(dst map[string][]string, dialect string, stmts ...string) map[string][]string {
+	key := normalizeDialect(dialect)
+	if key == "" {
+		return dst
+	}
+	for _, stmt := range stmts {
+		trimmed := strings.TrimSpace(stmt)
+		if trimmed == "" {
+			continue
+		}
+		if dst == nil {
+			dst = make(map[string][]string)
+		}
+		dst[key] = append(dst[key], trimmed)
+	}
+	return dst
+}
+
+func copyDialectDDL(src map[string][]string, dialect string) []string {
+	key := normalizeDialect(dialect)
+	if key == "" || len(src) == 0 {
+		return []string{}
+	}
+	stmts := src[key]
+	if len(stmts) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(stmts))
+	copy(out, stmts)
+	return out
+}
+
+func cloneDialectDDLMap(src map[string][]string) map[string][]string {
+	cloned := make(map[string][]string, len(src))
+	for dialect, stmts := range src {
+		stmtsCopy := make([]string, len(stmts))
+		copy(stmtsCopy, stmts)
+		cloned[dialect] = stmtsCopy
 	}
 	return cloned
 }
