@@ -138,3 +138,35 @@ type SchemaExporter interface {
 	// ExportSchema returns the raw DDL statements required to provision the registered schema.
 	ExportSchema(ctx context.Context) ([]string, error)
 }
+
+// SearchQuery defines full-text search parameters over a model's string fields,
+// optionally combined with structured filter conditions and pagination.
+type SearchQuery struct {
+	Model  string
+	Query  string
+	Fields []string
+	Where  []Condition
+	Limit  int
+	Offset int
+}
+
+// Searcher is an optional capability interface implemented by storage adapters
+// that support native full-text search (e.g. PostgreSQL tsvector/GIN, MySQL FULLTEXT,
+// SurrealDB BM25). Consumers can type-assert Adapter to Searcher and fall back to
+// FindMany when an adapter (such as adapter/memory) does not implement Searcher.
+type Searcher interface {
+	// Search executes a full-text search query over the target model's fields.
+	Search(ctx context.Context, q SearchQuery) ([]map[string]any, error)
+}
+
+// RawExecutor is an optional capability interface implemented by storage adapters
+// that allow parameterized engine-native queries as an explicit escape hatch.
+// Adapters that do not support a query language (such as adapter/memory) omit this interface.
+type RawExecutor interface {
+	// Engine returns the canonical dialect identifier (e.g. schema.DialectPostgres, schema.DialectSurrealDB).
+	Engine() string
+
+	// QueryRaw executes a parameterized engine-native query using named variables and
+	// participates in any active transaction propagated via ctx or the receiver.
+	QueryRaw(ctx context.Context, query string, vars map[string]any) ([]map[string]any, error)
+}
