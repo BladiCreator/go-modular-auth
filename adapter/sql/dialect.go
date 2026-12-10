@@ -27,7 +27,7 @@ type postgresDialect struct{}
 // Postgres returns the PostgreSQL dialect implementation.
 var Postgres Dialect = &postgresDialect{}
 
-func (d *postgresDialect) Name() string { return "postgres" }
+func (d *postgresDialect) Name() string { return schema.DialectPostgres }
 
 func (d *postgresDialect) Placeholder(index int) string {
 	return fmt.Sprintf("$%d", index)
@@ -81,7 +81,7 @@ type sqliteDialect struct{}
 // SQLite returns the SQLite dialect implementation.
 var SQLite Dialect = &sqliteDialect{}
 
-func (d *sqliteDialect) Name() string { return "sqlite" }
+func (d *sqliteDialect) Name() string { return schema.DialectSQLite }
 
 func (d *sqliteDialect) Placeholder(_ int) string {
 	return "?"
@@ -134,7 +134,7 @@ type mysqlDialect struct{}
 // MySQL returns the MySQL dialect implementation.
 var MySQL Dialect = &mysqlDialect{}
 
-func (d *mysqlDialect) Name() string { return "mysql" }
+func (d *mysqlDialect) Name() string { return schema.DialectMySQL }
 
 func (d *mysqlDialect) Placeholder(_ int) string {
 	return "?"

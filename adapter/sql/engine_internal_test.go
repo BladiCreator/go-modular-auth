@@ -146,7 +146,7 @@ func TestBaseAdapter_DDLGeneration_Postgres(t *testing.T) {
 		t.Errorf("missing foreign key in DDL: %s", accountDDL)
 	}
 
-	idxDDL := ad.buildCreateIndexDDL("auth_users", userModel.Indexes[0])
+	idxDDL := ad.buildCreateIndexDDL(userModel, userModel.Indexes[0])
 	if idxDDL != `CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_email" ON "auth_users" ("email")` {
 		t.Errorf("unexpected index DDL: %s", idxDDL)
 	}
@@ -187,7 +187,7 @@ func TestBaseAdapter_DDLGeneration_MySQL(t *testing.T) {
 		t.Errorf("missing DATETIME(6) type in DDL: %s", ddl)
 	}
 
-	idxDDL := ad.buildCreateIndexDDL("auth_users", userModel.Indexes[0])
+	idxDDL := ad.buildCreateIndexDDL(userModel, userModel.Indexes[0])
 	if idxDDL != "CREATE UNIQUE INDEX IF NOT EXISTS `idx_users_email` ON `auth_users` (`email`)" {
 		t.Errorf("unexpected mysql index DDL: %s", idxDDL)
 	}
@@ -281,18 +281,44 @@ func TestDialects_ErrorMapping(t *testing.T) {
 
 // --- In-Memory Driver Mock for database/sql ---
 
+type recordedSQL struct {
+	query string
+	args  []driver.Value
+	inTx  bool
+}
+
 type mockDriver struct {
-	mu      sync.Mutex
-	queries []string
-	rows    map[string][]map[string]any
+	mu          sync.Mutex
+	queries     []string
+	recorded    []recordedSQL
+	rows        map[string][]map[string]any
+	emptyResult bool
 }
 
 func (d *mockDriver) Open(name string) (driver.Conn, error) {
 	return &mockConn{d: d}, nil
 }
 
+func (d *mockDriver) reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.queries = nil
+	d.recorded = nil
+	d.emptyResult = false
+}
+
+func (d *mockDriver) lastRecorded() (recordedSQL, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.recorded) == 0 {
+		return recordedSQL{}, false
+	}
+	return d.recorded[len(d.recorded)-1], true
+}
+
 type mockConn struct {
-	d *mockDriver
+	d    *mockDriver
+	inTx bool
 }
 
 func (c *mockConn) Prepare(query string) (driver.Stmt, error) {
@@ -302,13 +328,23 @@ func (c *mockConn) Prepare(query string) (driver.Stmt, error) {
 func (c *mockConn) Close() error { return nil }
 
 func (c *mockConn) Begin() (driver.Tx, error) {
-	return &mockTx{}, nil
+	c.inTx = true
+	return &mockTx{c: c}, nil
 }
 
-type mockTx struct{}
+type mockTx struct {
+	c *mockConn
+}
 
-func (t *mockTx) Commit() error   { return nil }
-func (t *mockTx) Rollback() error { return nil }
+func (t *mockTx) Commit() error {
+	t.c.inTx = false
+	return nil
+}
+
+func (t *mockTx) Rollback() error {
+	t.c.inTx = false
+	return nil
+}
 
 type mockStmt struct {
 	c     *mockConn
@@ -322,14 +358,25 @@ func (s *mockStmt) NumInput() int { return -1 }
 func (s *mockStmt) Exec(args []driver.Value) (driver.Result, error) {
 	s.c.d.mu.Lock()
 	defer s.c.d.mu.Unlock()
+	argsCopy := append([]driver.Value(nil), args...)
 	s.c.d.queries = append(s.c.d.queries, s.query)
+	s.c.d.recorded = append(s.c.d.recorded, recordedSQL{query: s.query, args: argsCopy, inTx: s.c.inTx})
 	return driver.RowsAffected(1), nil
 }
 
 func (s *mockStmt) Query(args []driver.Value) (driver.Rows, error) {
 	s.c.d.mu.Lock()
 	defer s.c.d.mu.Unlock()
+	argsCopy := append([]driver.Value(nil), args...)
 	s.c.d.queries = append(s.c.d.queries, s.query)
+	s.c.d.recorded = append(s.c.d.recorded, recordedSQL{query: s.query, args: argsCopy, inTx: s.c.inTx})
+
+	if s.c.d.emptyResult {
+		return &mockRows{
+			columns: []string{"id", "email"},
+			data:    nil,
+		}, nil
+	}
 
 	if strings.Contains(s.query, "COUNT(*)") {
 		return &mockRows{
@@ -489,4 +536,358 @@ func TestBaseAdapter_CRUDAndTransactionWithMockDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Transaction failed: %v", err)
 	}
+}
+
+func TestRewriteNamedParams(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		dialect  Dialect
+		query    string
+		vars     map[string]any
+		wantSQL  string
+		wantArgs []any
+		wantErr  bool
+	}{
+		{
+			name:     "postgres rewrites repeated named params sequentially",
+			dialect:  Postgres,
+			query:    "SELECT * FROM users WHERE email = @email OR backup = @email AND org = @org_id",
+			vars:     map[string]any{"email": "a@b.com", "org_id": "org_1"},
+			wantSQL:  "SELECT * FROM users WHERE email = $1 OR backup = $2 AND org = $3",
+			wantArgs: []any{"a@b.com", "a@b.com", "org_1"},
+		},
+		{
+			name:     "mysql uses question mark placeholders",
+			dialect:  MySQL,
+			query:    "SELECT * FROM users WHERE id = @id AND status = @status",
+			vars:     map[string]any{"id": "u1", "status": "active"},
+			wantSQL:  "SELECT * FROM users WHERE id = ? AND status = ?",
+			wantArgs: []any{"u1", "active"},
+		},
+		{
+			name:     "ignores @ inside single quotes, escaped quotes, double quotes, dollar quotes, and comments",
+			dialect:  Postgres,
+			query:    "SELECT 'alice@example.com', 'it''s @ignored', \"col@name\", $$body @skip$$, $tag$tagged @skip$tag$ -- line @comment\n/* block @comment */ FROM users WHERE vec @@ plainto_tsquery('simple', @term) AND note = @note",
+			vars:     map[string]any{"term": "auth", "note": "ok"},
+			wantSQL:  "SELECT 'alice@example.com', 'it''s @ignored', \"col@name\", $$body @skip$$, $tag$tagged @skip$tag$ -- line @comment\n/* block @comment */ FROM users WHERE vec @@ plainto_tsquery('simple', $1) AND note = $2",
+			wantArgs: []any{"auth", "ok"},
+		},
+		{
+			name:     "ignores @ preceded by alphanumeric or @",
+			dialect:  Postgres,
+			query:    "SELECT foo@bar, @@baz, @valid FROM t",
+			vars:     map[string]any{"valid": 42},
+			wantSQL:  "SELECT foo@bar, @@baz, $1 FROM t",
+			wantArgs: []any{42},
+		},
+		{
+			name:    "missing named param returns error",
+			dialect: Postgres,
+			query:   "SELECT * FROM users WHERE id = @missing",
+			vars:    map[string]any{"other": "1"},
+			wantErr: true,
+		},
+		{
+			name:     "query with no params succeeds with nil vars",
+			dialect:  SQLite,
+			query:    "SELECT 1",
+			vars:     nil,
+			wantSQL:  "SELECT 1",
+			wantArgs: []any{},
+		},
+		{
+			name:     "mysql handles backslash-escaped quotes inside string literals",
+			dialect:  MySQL,
+			query:    `SELECT 'don\'t rewrite @ignored \\' , @real`,
+			vars:     map[string]any{"real": "ok"},
+			wantSQL:  `SELECT 'don\'t rewrite @ignored \\' , ?`,
+			wantArgs: []any{"ok"},
+		},
+		{
+			name:     "postgres handles E-prefixed backslash-escaped string literals",
+			dialect:  Postgres,
+			query:    `SELECT E'escaped \' @ignored \\', e'lower \' @skip', @real`,
+			vars:     map[string]any{"real": "ok"},
+			wantSQL:  `SELECT E'escaped \' @ignored \\', e'lower \' @skip', $1`,
+			wantArgs: []any{"ok"},
+		},
+		{
+			name:     "identifier containing dollar signs does not trigger dollar-quote swallowing",
+			dialect:  Postgres,
+			query:    `SELECT a$b$c, @real FROM t`,
+			vars:     map[string]any{"real": 7},
+			wantSQL:  `SELECT a$b$c, $1 FROM t`,
+			wantArgs: []any{7},
+		},
+		{
+			name:     "non-postgres dialects do not treat $$ as dollar-quoted strings",
+			dialect:  MySQL,
+			query:    `SELECT $$ , @real`,
+			vars:     map[string]any{"real": 9},
+			wantSQL:  `SELECT $$ , ?`,
+			wantArgs: []any{9},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gotSQL, gotArgs, err := rewriteNamedParams(tt.query, tt.vars, tt.dialect)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got SQL=%q args=%v", gotSQL, gotArgs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("rewriteNamedParams() unexpected error: %v", err)
+			}
+			if gotSQL != tt.wantSQL {
+				t.Errorf("SQL =\n  %s\nwant:\n  %s", gotSQL, tt.wantSQL)
+			}
+			if len(gotArgs) != len(tt.wantArgs) {
+				t.Fatalf("args len = %d (%v), want %d (%v)", len(gotArgs), gotArgs, len(tt.wantArgs), tt.wantArgs)
+			}
+			for i := range tt.wantArgs {
+				if gotArgs[i] != tt.wantArgs[i] {
+					t.Errorf("args[%d] = %#v, want %#v", i, gotArgs[i], tt.wantArgs[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBaseAdapter_BuildSearchQuery(t *testing.T) {
+	t.Parallel()
+
+	m := schema.NewModel("articles", "app_articles", "id")
+	_ = m.AddField(schema.Field{Name: "id", Type: schema.TypeString, Required: true})
+	_ = m.AddField(schema.Field{Name: "title", DBName: "article_title", Type: schema.TypeString, Required: true})
+	_ = m.AddField(schema.Field{Name: "body", Type: schema.TypeString})
+	_ = m.AddField(schema.Field{Name: "summary", Type: schema.TypeString})
+	_ = m.AddField(schema.Field{Name: "published", Type: schema.TypeBool})
+	m.Indexes = append(m.Indexes, schema.Index{
+		Name:   "ft_articles",
+		Fields: []string{"title", "body"},
+		Kind:   schema.IndexFullText,
+	})
+
+	q := adapter.SearchQuery{
+		Model:  "articles",
+		Query:  "modular auth",
+		Fields: []string{"title", "body", "title"},
+		Where:  []adapter.Condition{adapter.Eq("published", true)},
+		Limit:  5,
+		Offset: 10,
+	}
+
+	tests := []struct {
+		name     string
+		dialect  Dialect
+		query    adapter.SearchQuery
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:     "PostgreSQL tsvector reuses $1 in ts_rank and deduplicates fields",
+			dialect:  Postgres,
+			query:    q,
+			wantSQL:  `SELECT * FROM "app_articles" WHERE to_tsvector('simple', coalesce("article_title", '') || ' ' || coalesce("body", '')) @@ plainto_tsquery('simple', $1) AND "published" = $2 ORDER BY ts_rank(to_tsvector('simple', coalesce("article_title", '') || ' ' || coalesce("body", '')), plainto_tsquery('simple', $1)) DESC LIMIT 5 OFFSET 10`,
+			wantArgs: []any{"modular auth", true},
+		},
+		{
+			name:     "MySQL MATCH AGAINST when matching IndexFullText exists",
+			dialect:  MySQL,
+			query:    q,
+			wantSQL:  "SELECT * FROM `app_articles` WHERE MATCH(`article_title`, `body`) AGAINST(? IN NATURAL LANGUAGE MODE) AND `published` = ? LIMIT 5 OFFSET 10",
+			wantArgs: []any{"modular auth", true},
+		},
+		{
+			name:    "MySQL falls back to escaped LIKE when columns lack matching IndexFullText",
+			dialect: MySQL,
+			query: adapter.SearchQuery{
+				Model:  "articles",
+				Query:  `100%_done\ok`,
+				Fields: []string{"title", "summary"},
+				Offset: 4,
+			},
+			wantSQL:  "SELECT * FROM `app_articles` WHERE (LOWER(`article_title`) LIKE LOWER(?) ESCAPE '\\\\' OR LOWER(`summary`) LIKE LOWER(?) ESCAPE '\\\\') LIMIT 18446744073709551615 OFFSET 4",
+			wantArgs: []any{`%100\%\_done\\ok%`, `%100\%\_done\\ok%`},
+		},
+		{
+			name:    "SQLite escapes LIKE wildcards and emits LIMIT -1 before OFFSET",
+			dialect: SQLite,
+			query: adapter.SearchQuery{
+				Model:  "articles",
+				Query:  `50%_off\now`,
+				Fields: []string{"title", "body"},
+				Where:  []adapter.Condition{adapter.Eq("published", true)},
+				Offset: 10,
+			},
+			wantSQL:  `SELECT * FROM "app_articles" WHERE (LOWER("article_title") LIKE LOWER(?) ESCAPE '\' OR LOWER("body") LIKE LOWER(?) ESCAPE '\') AND "published" = ? LIMIT -1 OFFSET 10`,
+			wantArgs: []any{`%50\%\_off\\now%`, `%50\%\_off\\now%`, true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ba := New(nil, tt.dialect)
+			gotSQL, gotArgs, err := ba.buildSearchQuery(m, tt.query)
+			if err != nil {
+				t.Fatalf("buildSearchQuery() unexpected error: %v", err)
+			}
+			if gotSQL != tt.wantSQL {
+				t.Errorf("SQL =\n  %s\nwant:\n  %s", gotSQL, tt.wantSQL)
+			}
+			if len(gotArgs) != len(tt.wantArgs) {
+				t.Fatalf("args len = %d (%v), want %d (%v)", len(gotArgs), gotArgs, len(tt.wantArgs), tt.wantArgs)
+			}
+			for i := range tt.wantArgs {
+				if gotArgs[i] != tt.wantArgs[i] {
+					t.Errorf("args[%d] = %#v, want %#v", i, gotArgs[i], tt.wantArgs[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBaseAdapter_SearchAndQueryRawWithMockDB(t *testing.T) {
+	db := initMockDB(t)
+	defer db.Close()
+
+	ba := New(db, Postgres)
+	if err := ba.RegisterSchema(t.Context(), sampleSchema()); err != nil {
+		t.Fatalf("RegisterSchema failed: %v", err)
+	}
+
+	t.Run("Search rejects empty or whitespace-only Fields even when Query is blank", func(t *testing.T) {
+		if _, err := ba.Search(t.Context(), adapter.SearchQuery{Model: "users", Query: "alice"}); err == nil {
+			t.Fatal("expected error when SearchQuery.Fields is empty")
+		}
+		if _, err := ba.Search(t.Context(), adapter.SearchQuery{Model: "users", Query: "   ", Fields: []string{"  ", "\t"}}); err == nil {
+			t.Fatal("expected error when SearchQuery.Fields contains only whitespace")
+		}
+	})
+
+	t.Run("Search and QueryRaw return clean error on nil db instead of panicking", func(t *testing.T) {
+		nilDBAdapter := New(nil, Postgres)
+		if _, err := nilDBAdapter.Search(t.Context(), adapter.SearchQuery{Model: "users", Query: "alice", Fields: []string{"email"}}); err == nil {
+			t.Fatal("expected error from Search on nil db")
+		}
+		if _, err := nilDBAdapter.Search(t.Context(), adapter.SearchQuery{Model: "users", Query: "", Fields: []string{"email"}}); err == nil {
+			t.Fatal("expected error from blank-query Search on nil db")
+		}
+		if _, err := nilDBAdapter.QueryRaw(t.Context(), "SELECT 1", nil); err == nil {
+			t.Fatal("expected error from QueryRaw on nil db")
+		}
+	})
+
+	t.Run("Search with blank query delegates to FindMany", func(t *testing.T) {
+		testDriver.reset()
+		rows, err := ba.Search(t.Context(), adapter.SearchQuery{
+			Model:  "users",
+			Query:  "   ",
+			Fields: []string{"email"},
+			Where:  []adapter.Condition{adapter.Eq("id", "u-1")},
+			Limit:  3,
+		})
+		if err != nil {
+			t.Fatalf("Search blank query failed: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("expected 1 row, got %d", len(rows))
+		}
+		rec, ok := testDriver.lastRecorded()
+		if !ok {
+			t.Fatal("expected recorded SQL query")
+		}
+		wantSQL := `SELECT * FROM "auth_users" WHERE "id" = $1 LIMIT 3`
+		if rec.query != wantSQL {
+			t.Errorf("delegated SQL = %q, want %q", rec.query, wantSQL)
+		}
+	})
+
+	t.Run("Search with query executes full-text SQL", func(t *testing.T) {
+		testDriver.reset()
+		rows, err := ba.Search(t.Context(), adapter.SearchQuery{
+			Model:  "users",
+			Query:  "alice",
+			Fields: []string{"email"},
+		})
+		if err != nil {
+			t.Fatalf("Search failed: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("expected 1 row, got %d", len(rows))
+		}
+		rec, ok := testDriver.lastRecorded()
+		if !ok {
+			t.Fatal("expected recorded SQL query")
+		}
+		if !strings.Contains(rec.query, "to_tsvector") || !strings.Contains(rec.query, "ts_rank") {
+			t.Errorf("expected postgres full-text query, got %q", rec.query)
+		}
+	})
+
+	t.Run("QueryRaw rejects blank query and missing params", func(t *testing.T) {
+		if _, err := ba.QueryRaw(t.Context(), "   ", nil); err == nil {
+			t.Fatal("expected error on blank QueryRaw")
+		}
+		if _, err := ba.QueryRaw(t.Context(), "SELECT * FROM auth_users WHERE id = @missing", nil); err == nil {
+			t.Fatal("expected error on missing param in QueryRaw")
+		}
+	})
+
+	t.Run("QueryRaw returns non-nil empty slice when no rows returned", func(t *testing.T) {
+		testDriver.reset()
+		testDriver.mu.Lock()
+		testDriver.emptyResult = true
+		testDriver.mu.Unlock()
+
+		rows, err := ba.QueryRaw(t.Context(), "SELECT * FROM auth_users WHERE email = @email", map[string]any{"email": "none@example.com"})
+		if err != nil {
+			t.Fatalf("QueryRaw failed: %v", err)
+		}
+		if rows == nil || len(rows) != 0 {
+			t.Fatalf("expected non-nil empty slice, got %#v", rows)
+		}
+	})
+
+	t.Run("QueryRaw participates in active sqltx transaction", func(t *testing.T) {
+		testDriver.reset()
+		err := ba.Transaction(t.Context(), func(txCtx context.Context, tx adapter.Adapter) error {
+			rawExec, ok := tx.(adapter.RawExecutor)
+			if !ok {
+				t.Fatal("expected transactional adapter to implement adapter.RawExecutor")
+			}
+			rows, qErr := rawExec.QueryRaw(txCtx, "SELECT * FROM auth_users WHERE id = @id", map[string]any{"id": "u-1"})
+			if qErr != nil {
+				return qErr
+			}
+			if len(rows) != 1 || rows[0]["id"] != "u-1" {
+				t.Errorf("unexpected QueryRaw rows: %+v", rows)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Transaction with QueryRaw failed: %v", err)
+		}
+
+		rec, ok := testDriver.lastRecorded()
+		if !ok {
+			t.Fatal("expected recorded QueryRaw call")
+		}
+		if !rec.inTx {
+			t.Error("expected QueryRaw inside Transaction to execute on active sql.Tx")
+		}
+		if rec.query != "SELECT * FROM auth_users WHERE id = $1" {
+			t.Errorf("rewritten query = %q", rec.query)
+		}
+		if len(rec.args) != 1 || rec.args[0] != "u-1" {
+			t.Errorf("recorded args = %#v, want [u-1]", rec.args)
+		}
+	})
 }

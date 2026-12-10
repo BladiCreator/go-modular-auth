@@ -3,8 +3,14 @@ package sqladapter_test
 import (
 	"testing"
 
+	"github.com/BladiCreator/go-modular-auth/adapter"
 	sqladapter "github.com/BladiCreator/go-modular-auth/adapter/sql"
 	"github.com/BladiCreator/go-modular-auth/schema"
+)
+
+var (
+	_ adapter.Searcher    = (*sqladapter.BaseAdapter)(nil)
+	_ adapter.RawExecutor = (*sqladapter.BaseAdapter)(nil)
 )
 
 func TestDialects_PlaceholdersAndQuotes(t *testing.T) {
@@ -120,6 +126,122 @@ func TestBaseAdapter_ExportSchema(t *testing.T) {
 			}
 			if stmts1[1] != tt.expectedIdx {
 				t.Errorf("expected index DDL:\n%s\ngot:\n%s", tt.expectedIdx, stmts1[1])
+			}
+		})
+	}
+}
+
+func TestBaseAdapter_ExportSchema_DialectDDLAndIndexKinds(t *testing.T) {
+	t.Parallel()
+
+	s := schema.New()
+	s.AddDialectDDL(schema.DialectPostgres, "CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+	s.AddDialectDDL(schema.DialectMySQL, "SET sql_mode = 'STRICT_TRANS_TABLES';")
+	s.AddDialectDDL(schema.DialectSurrealDB, "DEFINE ANALYZER custom TOKENIZERS blank;")
+
+	articles := schema.NewModel("articles", "app_articles", "id")
+	_ = articles.AddField(schema.Field{Name: "id", Type: schema.TypeString, Required: true})
+	_ = articles.AddField(schema.Field{Name: "title", DBName: "article_title", Type: schema.TypeString, Required: true})
+	_ = articles.AddField(schema.Field{Name: "body", Type: schema.TypeString})
+	_ = articles.AddField(schema.Field{Name: "slug", Type: schema.TypeString, Required: true})
+	articles.Indexes = append(articles.Indexes,
+		schema.Index{
+			Name:   "idx_articles_ft",
+			Fields: []string{"title", "body"},
+			Kind:   schema.IndexFullText,
+		},
+		schema.Index{
+			Name:   "idx_articles_slug_hash",
+			Fields: []string{"slug"},
+			Kind:   schema.IndexHash,
+		},
+	)
+	articles.AddDialectDDL(schema.DialectPostgres, `CREATE TRIGGER trg_articles_audit AFTER INSERT ON "app_articles" FOR EACH ROW EXECUTE FUNCTION audit_fn();`)
+	articles.AddDialectDDL(schema.DialectSQLite, `CREATE TRIGGER trg_articles_sqlite AFTER INSERT ON "app_articles" BEGIN SELECT 1; END;`)
+	_ = s.AddModel(articles)
+
+	tests := []struct {
+		name      string
+		dialect   sqladapter.Dialect
+		wantStmts []string
+	}{
+		{
+			name:    "PostgreSQL emits schema DDL, GIN tsvector fulltext, USING HASH, and model DDL",
+			dialect: sqladapter.Postgres,
+			wantStmts: []string{
+				"CREATE EXTENSION IF NOT EXISTS pg_trgm;",
+				`CREATE TABLE IF NOT EXISTS "app_articles" ("id" VARCHAR(255) PRIMARY KEY, "body" VARCHAR(255), "slug" VARCHAR(255) NOT NULL, "article_title" VARCHAR(255) NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS "idx_articles_ft" ON "app_articles" USING GIN (to_tsvector('simple', coalesce("article_title", '') || ' ' || coalesce("body", '')))`,
+				`CREATE INDEX IF NOT EXISTS "idx_articles_slug_hash" ON "app_articles" USING HASH ("slug")`,
+				`CREATE TRIGGER trg_articles_audit AFTER INSERT ON "app_articles" FOR EACH ROW EXECUTE FUNCTION audit_fn();`,
+			},
+		},
+		{
+			name:    "MySQL emits schema DDL, FULLTEXT INDEX, trailing USING HASH without IF NOT EXISTS, and skips other dialects",
+			dialect: sqladapter.MySQL,
+			wantStmts: []string{
+				"SET sql_mode = 'STRICT_TRANS_TABLES';",
+				"CREATE TABLE IF NOT EXISTS `app_articles` (`id` VARCHAR(255) PRIMARY KEY, `body` VARCHAR(255), `slug` VARCHAR(255) NOT NULL, `article_title` VARCHAR(255) NOT NULL)",
+				"CREATE FULLTEXT INDEX `idx_articles_ft` ON `app_articles` (`article_title`, `body`)",
+				"CREATE INDEX `idx_articles_slug_hash` ON `app_articles` (`slug`) USING HASH",
+			},
+		},
+		{
+			name:    "SQLite falls back to standard indexes and emits sqlite model DDL",
+			dialect: sqladapter.SQLite,
+			wantStmts: []string{
+				`CREATE TABLE IF NOT EXISTS "app_articles" ("id" TEXT PRIMARY KEY, "body" TEXT, "slug" TEXT NOT NULL, "article_title" TEXT NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS "idx_articles_ft" ON "app_articles" ("article_title", "body")`,
+				`CREATE INDEX IF NOT EXISTS "idx_articles_slug_hash" ON "app_articles" ("slug")`,
+				`CREATE TRIGGER trg_articles_sqlite AFTER INSERT ON "app_articles" BEGIN SELECT 1; END;`,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ba := sqladapter.New(nil, tt.dialect)
+			if err := ba.RegisterSchema(t.Context(), s); err != nil {
+				t.Fatalf("RegisterSchema failed: %v", err)
+			}
+
+			got, err := ba.ExportSchema(t.Context())
+			if err != nil {
+				t.Fatalf("ExportSchema failed: %v", err)
+			}
+			if len(got) != len(tt.wantStmts) {
+				t.Fatalf("ExportSchema returned %d statements, want %d:\ngot:  %#v\nwant: %#v", len(got), len(tt.wantStmts), got, tt.wantStmts)
+			}
+			for i := range tt.wantStmts {
+				if got[i] != tt.wantStmts[i] {
+					t.Errorf("stmt[%d] =\n  %s\nwant:\n  %s", i, got[i], tt.wantStmts[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBaseAdapter_Engine(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		dialect sqladapter.Dialect
+		want    string
+	}{
+		{name: "postgres", dialect: sqladapter.Postgres, want: schema.DialectPostgres},
+		{name: "mysql", dialect: sqladapter.MySQL, want: schema.DialectMySQL},
+		{name: "sqlite", dialect: sqladapter.SQLite, want: schema.DialectSQLite},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ba := sqladapter.New(nil, tt.dialect)
+			if got := ba.Engine(); got != tt.want {
+				t.Errorf("Engine() = %q, want %q", got, tt.want)
 			}
 		})
 	}
