@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/BladiCreator/go-modular-auth/adapter"
 )
@@ -109,13 +111,7 @@ func (r *Repository[T]) FindMany(ctx context.Context, q adapter.Query) ([]T, err
 	if err != nil {
 		return nil, err
 	}
-	results := make([]T, len(rows))
-	for i, row := range rows {
-		if err := fromMap(row, &results[i]); err != nil {
-			return nil, err
-		}
-	}
-	return results, nil
+	return decodeRows[T](rows)
 }
 
 // Update modifies matching records in the model.
@@ -140,6 +136,121 @@ func (r *Repository[T]) Count(ctx context.Context, where ...adapter.Condition) (
 		return 0, ErrAdapterNotConfigured
 	}
 	return r.adapter.Count(ctx, r.modelName, where)
+}
+
+// Search performs a full-text search over q.Fields on this repository's model.
+// When the underlying adapter implements adapter.Searcher, Search delegates directly
+// to the native full-text engine. Otherwise it transparently falls back to FindMany
+// with case-insensitive multi-token substring matching across q.Fields plus Offset
+// and Limit pagination.
+func (r *Repository[T]) Search(ctx context.Context, q adapter.SearchQuery) ([]T, error) {
+	if r.adapter == nil {
+		return nil, ErrAdapterNotConfigured
+	}
+	fields, err := normalizeSearchFields(q.Fields)
+	if err != nil {
+		return nil, err
+	}
+
+	q.Model = r.modelName
+	q.Fields = fields
+	if searcher, ok := r.adapter.(adapter.Searcher); ok {
+		rows, err := searcher.Search(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		return decodeRows[T](rows)
+	}
+
+	rows, err := r.adapter.FindMany(ctx, adapter.Query{
+		Model: r.modelName,
+		Where: q.Where,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	filtered := rows
+	if trimmed := strings.TrimSpace(q.Query); trimmed != "" {
+		tokens := strings.Fields(strings.ToLower(trimmed))
+		filtered = make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			if rowMatchesTokens(row, fields, tokens) {
+				filtered = append(filtered, row)
+			}
+		}
+	}
+
+	if q.Offset > 0 {
+		if q.Offset >= len(filtered) {
+			return []T{}, nil
+		}
+		filtered = filtered[q.Offset:]
+	}
+	if q.Limit > 0 && q.Limit < len(filtered) {
+		filtered = filtered[:q.Limit]
+	}
+
+	return decodeRows[T](filtered)
+}
+
+func normalizeSearchFields(fields []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("sdk db: search requires at least one non-empty field")
+	}
+	return out, nil
+}
+
+func decodeRows[T any](rows []map[string]any) ([]T, error) {
+	results := make([]T, len(rows))
+	for i, row := range rows {
+		if err := fromMap(row, &results[i]); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+func rowMatchesTokens(row map[string]any, fields, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	fieldVals := make([]string, 0, len(fields))
+	for _, field := range fields {
+		raw, ok := row[field]
+		if !ok {
+			continue
+		}
+		if s, ok := raw.(string); ok {
+			fieldVals = append(fieldVals, strings.ToLower(s))
+		}
+	}
+	for _, tok := range tokens {
+		matched := false
+		for _, val := range fieldVals {
+			if strings.Contains(val, tok) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 func toMap(v any) (map[string]any, error) {
